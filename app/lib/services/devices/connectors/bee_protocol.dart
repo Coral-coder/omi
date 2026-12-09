@@ -268,6 +268,10 @@ class BeeAdtsAssembler {
   final List<int> _buffer = [];
   int _warmup;
 
+  /// Valid frames found so far, the warm-up ones included. Stays 0 while the
+  /// input is not AAC at all (a wrong key gives noise with no frames in it).
+  int framesFound = 0;
+
   BeeAdtsAssembler({int warmup = defaultWarmup}) : _warmup = warmup;
 
   static bool _isSync(List<int> b, int i) => b[i] == 0xFF && (b[i + 1] & 0xF6) == 0xF0;
@@ -294,6 +298,7 @@ class BeeAdtsAssembler {
         i++; // the frame doesn't end at another header, so this one was false
         continue;
       }
+      framesFound++;
       if (_warmup > 0) {
         _warmup--;
       } else {
@@ -309,11 +314,13 @@ class BeeAdtsAssembler {
   void reset({int warmup = defaultWarmup}) {
     _buffer.clear();
     _warmup = warmup;
+    framesFound = 0;
   }
 }
 
-/// Whether plaintext starts with an ADTS sync word. Checked on the first
-/// decrypted packet: anything else means the key (or framing) is wrong.
+/// Whether plaintext starts with an ADTS sync word. Only true for a packet that
+/// begins on a frame boundary, so it can't judge a key by itself; the connection
+/// goes by [BeeAdtsAssembler.framesFound] instead.
 bool beeLooksLikeAdts(List<int> plaintext) =>
     plaintext.length >= 2 && plaintext[0] == 0xFF && (plaintext[1] & 0xF0) == 0xF0;
 

@@ -407,6 +407,7 @@ class BeeAccountAuth {
       // are tried, so the whole fetch stays well inside beeFetchTimeout.
       Uint8List? aesKey;
       Object lastError = const BeeCloudException(BeeFetchFailure.recoveryNotFound);
+      BeeCloudException? wrongPassphrase;
       for (final apiHost in apiHostCandidates) {
         try {
           final blob = await _fetchRecoveryBlob(apiHost: apiHost, ephemeral: ephemeral, client: c);
@@ -425,12 +426,14 @@ class BeeAccountAuth {
           );
           return BeeKeyFetchResult(token, apiHost);
         } on BeeCloudException catch (e) {
-          // A wrong passphrase won't get better on another host.
-          if (e.reason == BeeFetchFailure.wrongPassphrase) rethrow;
+          // The recovery data is picked out of the reply by shape, so a value
+          // that doesn't open may be the wrong field and not a wrong passphrase.
+          // Try the next host before saying so.
+          if (e.reason == BeeFetchFailure.wrongPassphrase) wrongPassphrase ??= e;
           lastError = e;
         }
       }
-      throw lastError;
+      throw wrongPassphrase ?? lastError;
     } finally {
       if (client == null) c.close();
     }

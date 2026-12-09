@@ -627,8 +627,9 @@ class BtDevice {
 
   bool get isBeeFirmwareUnsupported {
     if (type != DeviceType.bee) return false;
-    // Encrypted firmware works once this bracelet's audio key has been imported.
-    if (BeeKeyStore.hasKeyCached(id)) return false;
+    // Encrypted firmware works once this bracelet's audio key has been imported,
+    // unless the last connection showed that the stored key isn't this bracelet's.
+    if (BeeKeyStore.hasKeyCached(id) && !BeeDeviceConnection.storedKeyFailed(id)) return false;
     final fw = firmwareRevision;
     if (fw.isEmpty) return false;
     final parts = fw.split('.');

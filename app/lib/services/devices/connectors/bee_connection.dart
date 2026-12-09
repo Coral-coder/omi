@@ -16,7 +16,7 @@ const int beeCmdGetFirmwareVersion = 0xC005;
 /// Result of the last encrypted-audio setup for a bracelet. The key page turns
 /// each value into a localized message.
 enum BeeEncryptionStatus {
-  /// Key and session nonce are in place; audio decrypts.
+  /// Audio from the bracelet decrypted to valid AAC frames.
   ready,
 
   /// Key and nonce are set, but the bracelet reports Opus, which isn't decoded.
@@ -43,7 +43,8 @@ enum BeeEncryptionStatus {
   /// The bracelet didn't send a session nonce.
   noSessionNonce,
 
-  /// Audio arrives but doesn't decrypt to AAC: the key isn't this bracelet's.
+  /// [BeeDeviceConnection.keyCheckBytes] of audio arrived without one valid AAC
+  /// frame after decryption: the key isn't this bracelet's.
   keyDoesNotDecrypt,
 
   /// The setup failed for another reason.
@@ -76,8 +77,30 @@ class BeeDeviceConnection extends CustomDeviceConnection {
   BeeAudioDecryptor? _decryptor;
   List<int>? _nonce;
   final _adts = BeeAdtsAssembler();
-  bool _firstPacketLogged = false;
   bool _dropLogged = false;
+
+  /// A valid AAC frame has come out of this session's decrypted audio.
+  bool _keyVerified = false;
+
+  /// This session's audio never decrypted to AAC; its packets are dropped.
+  bool _keyMismatch = false;
+
+  /// The bracelet reported Opus for this session, which isn't decoded.
+  bool _opus = false;
+
+  /// Decrypted bytes seen in this session before any valid frame.
+  int _unverifiedBytes = 0;
+
+  /// [connect] is running and does the handshake itself.
+  bool _connecting = false;
+
+  /// The handshake has been started at least once on this connection object.
+  bool _setupStarted = false;
+
+  /// How much decrypted audio may pass without one valid AAC frame before the
+  /// key is called wrong. Real audio has a frame every few hundred bytes; noise
+  /// from a wrong key has none.
+  static const int keyCheckBytes = 8192;
 
   BeeDeviceConnection(super.device, super.transport);
 
@@ -245,6 +268,7 @@ class BeeDeviceConnection extends CustomDeviceConnection {
       _dropOnce('no key or session nonce');
       return const [];
     }
+    if (_keyMismatch || _opus) return const [];
     List<int>? plaintext;
     try {
       plaintext = decryptor.decryptPacket(data, nonce);
@@ -256,14 +280,58 @@ class BeeDeviceConnection extends CustomDeviceConnection {
       _dropOnce('packet too short (${data.length} bytes)');
       return const [];
     }
-    if (!_firstPacketLogged) {
-      _firstPacketLogged = true;
-      final adts = beeLooksLikeAdts(plaintext);
-      Logger.debug(
-          '[Bee] first decrypted packet: ${plaintext.length} bytes, ${adts ? "ADTS ok" : "not ADTS (wrong key?)"}');
-      if (!adts) _report(device.id, BeeEncryptionStatus.keyDoesNotDecrypt);
+    final frames = _adts.append(plaintext);
+    if (!_keyVerified) {
+      // The key is judged by whole AAC frames, not by how one packet starts: a
+      // packet can begin in the middle of a frame.
+      if (_adts.framesFound > 0) {
+        _keyVerified = true;
+        _report(device.id, BeeEncryptionStatus.ready);
+      } else {
+        _unverifiedBytes += plaintext.length;
+        if (_unverifiedBytes >= keyCheckBytes) {
+          _keyMismatch = true;
+          _adts.reset();
+          _report(device.id, BeeEncryptionStatus.keyDoesNotDecrypt);
+          return const [];
+        }
+      }
     }
-    return _adts.append(plaintext);
+    return frames;
+  }
+
+  void _resetSession() {
+    _decryptor = null;
+    _nonce = null;
+    _adts.reset();
+    _dropLogged = false;
+    _keyVerified = false;
+    _keyMismatch = false;
+    _opus = false;
+    _unverifiedBytes = 0;
+  }
+
+  /// Whether the last connection showed that the stored key is not this
+  /// bracelet's, so the firmware warning should come back.
+  static bool storedKeyFailed(String deviceId) {
+    final status = encryptionStatus.value[deviceId];
+    return status == BeeEncryptionStatus.wrongDevice || status == BeeEncryptionStatus.keyDoesNotDecrypt;
+  }
+
+  /// Called when a key was saved for [deviceId]; it is used on the next connection.
+  static void noteKeySaved(String deviceId) => _report(deviceId, BeeEncryptionStatus.keySaved);
+
+  /// The link came back without a new [connect] (a native auto-reconnect). The
+  /// session nonce belongs to the old link, so drop it and run the handshake
+  /// again; until it finishes, audio packets are dropped instead of decrypting
+  /// to noise.
+  @override
+  void onPhysicalConnectionEstablished() {
+    _resetSession();
+    if (_connecting || !_setupStarted) return;
+    // Not from inside the state callback itself: the handshake writes to the link.
+    final epoch = connectionEpoch;
+    unawaited(Future<void>.microtask(() => _finishSetup(epoch)));
   }
 
   void _dropOnce(String why) {
@@ -288,29 +356,34 @@ class BeeDeviceConnection extends CustomDeviceConnection {
   /// Test hook: install a key and nonce as if the handshake had finished.
   @visibleForTesting
   void debugSetEncryptedSession(List<int> key, List<int> nonce) {
+    _resetSession();
     _encrypted = true;
     _decryptor = BeeAudioDecryptor(key);
     _nonce = List<int>.unmodifiable(nonce);
-    _adts.reset();
-    _firstPacketLogged = false;
-    _dropLogged = false;
   }
 
   @override
   Future<void> connect({Function(String deviceId, DeviceConnectionState state)? onConnectionStateChanged}) async {
-    await BeeKeyStore.warmUp(device.id);
-    await super.connect(onConnectionStateChanged: onConnectionStateChanged);
-    final epoch = connectionEpoch;
-    await _queryFirmwareVersion();
-    if (_cachedFirmwareVersion != null) {
-      device = device.copyWith(firmwareRevision: _cachedFirmwareVersion);
+    _connecting = true;
+    try {
+      await BeeKeyStore.warmUp(device.id);
+      await super.connect(onConnectionStateChanged: onConnectionStateChanged);
+      await _queryFirmwareVersion();
+      if (_cachedFirmwareVersion != null) {
+        device = device.copyWith(firmwareRevision: _cachedFirmwareVersion);
+      }
+      // Read the epoch here, so a link that dropped and came back during the
+      // firmware query still gets its handshake.
+      await _finishSetup(connectionEpoch);
+    } finally {
+      _connecting = false;
     }
-    await _finishSetup(epoch);
   }
 
   /// Runs the encrypted-audio handshake, then subscribes to audio. Returns
   /// whether audio was subscribed.
   Future<bool> _finishSetup(int epoch) async {
+    _setupStarted = true;
     try {
       await _setUpEncryptionIfNeeded(epoch);
     } catch (e) {
@@ -415,12 +488,18 @@ class BeeDeviceConnection extends CustomDeviceConnection {
         ? beeParseDeviceStateCodec(stateReply.payload)
         : null;
 
+    if (!_stillConnected(epoch)) return;
+    _resetSession();
     _decryptor = BeeAudioDecryptor(material.ctrKey);
     _nonce = nonce;
-    _adts.reset();
-    _firstPacketLogged = false;
-    _dropLogged = false;
-    _report(id, codec == BeeCodec.opus ? BeeEncryptionStatus.opusNotSupported : BeeEncryptionStatus.ready);
+    if (codec == BeeCodec.opus) {
+      _opus = true;
+      _report(id, BeeEncryptionStatus.opusNotSupported);
+    } else {
+      // Not "ready" yet: that is reported once audio really decrypts to AAC
+      // (see processAudioFrames). Clear whatever the last connection left.
+      _clearStatus(id);
+    }
   }
 
   /// Sends one control command and waits for the reply that answers it. Error
@@ -545,7 +624,7 @@ class BeeDeviceConnection extends CustomDeviceConnection {
   static Future<BeeKeyMaterial> _store(String deviceId, String secureId, BeeKeyFetchResult result) async {
     final material = result.materialFor(secureId); // throws on a bad size or another bracelet's token
     await BeeKeyStore.save(deviceId, material);
-    _report(deviceId, BeeEncryptionStatus.keySaved);
+    noteKeySaved(deviceId);
     Logger.debug('[Bee] fetched a ${result.keyToken.length}-byte key token via ${result.apiHost}; stored.');
     return material;
   }

@@ -351,9 +351,55 @@ void main() {
       expect(await run('0.6.1'), isTrue);
       expect(transport.writes, _handshakeCommands);
       expect(transport.installedToken, vToken);
-      expect(status(), BeeEncryptionStatus.ready);
+      // Not ready until audio has decrypted to a valid frame.
+      expect(status(), isNull);
       expect(conn.isEncryptedStream, isTrue);
       expect(transport.audioSubscriptions, 1);
+      for (final p in vStreamPackets) {
+        conn.processAudioFrames(p);
+      }
+      expect(status(), BeeEncryptionStatus.ready);
+    });
+
+    test('a key that never decrypts to AAC is reported and its audio dropped', () async {
+      // A bare key that is not the bracelet's: nothing checks it before audio.
+      await BeeKeyStore.save(id, BeeKeyMaterial.fromBytes(List<int>.filled(16, 0x42))!);
+      connectTo(_FakeBeeTransport(sealed: true));
+      expect(await run('0.6.1'), isTrue);
+      expect(status(), isNull);
+      var emitted = 0;
+      var sequence = 0;
+      while (status() == null && sequence < 1000) {
+        final packet = [0, 0, (sequence >> 8) & 0xFF, sequence & 0xFF, ...List<int>.filled(200, 0)];
+        emitted += conn.processAudioFrames(packet).length;
+        sequence++;
+      }
+      expect(status(), BeeEncryptionStatus.keyDoesNotDecrypt);
+      expect(emitted, 0);
+      expect(conn.processAudioFrames(vStreamPackets.first), isEmpty);
+      final dev = BtDevice(id: id, name: 'Bee', type: DeviceType.bee, rssi: -40).copyWith(firmwareRevision: '0.6.19');
+      expect(dev.isBeeFirmwareUnsupported, isTrue);
+    });
+
+    test('a link that comes back by itself gets a new handshake', () async {
+      await BeeKeyStore.save(id, BeeKeyMaterial.fromBytes(vToken)!);
+      final t = _FakeBeeTransport(sealed: true);
+      connectTo(t);
+      expect(await run('0.6.1'), isTrue);
+      const sealedHandshake = [beeCmdGetSecureIds, beeCmdGetSessionNonce, beeCmdGetDeviceState];
+      expect(t.writes, sealedHandshake);
+      t.emit(DeviceTransportState.disconnected);
+      t.emit(DeviceTransportState.connected);
+      // The old session nonce is gone at once, so nothing decrypts with it.
+      expect(conn.processAudioFrames(vStreamPackets.first), isEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(t.writes, [...sealedHandshake, ...sealedHandshake]);
+      final frames = <List<int>>[];
+      for (final p in vStreamPackets) {
+        frames.addAll(conn.processAudioFrames(p));
+      }
+      expect(frames, vStreamFrames);
+      expect(status(), BeeEncryptionStatus.ready);
     });
 
     test('reuses the key a sealed bracelet already has', () async {
@@ -361,7 +407,7 @@ void main() {
       connectTo(_FakeBeeTransport(sealed: true));
       expect(await run('0.6.1'), isTrue);
       expect(transport.writes, [beeCmdGetSecureIds, beeCmdGetSessionNonce, beeCmdGetDeviceState]);
-      expect(status(), BeeEncryptionStatus.ready);
+      expect(status(), isNull);
     });
 
     test('never installs another bracelet\'s token', () async {
@@ -408,7 +454,8 @@ void main() {
       // The link comes back before the old handshake's reply would have arrived.
       t.emit(DeviceTransportState.connected);
       expect(await result, isFalse);
-      expect(t.writes, [beeCmdGetSecureIds]);
+      // The old run sent nothing more; the new link started its own handshake.
+      expect(t.writes, [beeCmdGetSecureIds, beeCmdGetSecureIds]);
     });
 
     test('firmware before 0.6.1 skips the handshake', () async {

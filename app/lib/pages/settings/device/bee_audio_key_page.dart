@@ -169,6 +169,7 @@ class _BeeAudioKeyPageState extends State<BeeAudioKeyPage> {
       AppSnackbar.showSnackbarError(l10n.beeAudioKeySaveFailed);
       return;
     }
+    BeeDeviceConnection.noteKeySaved(_deviceId);
     _controller.clear();
     setState(() => _inputError = null);
     await _reload();
